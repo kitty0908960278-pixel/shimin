@@ -116,6 +116,11 @@ function myProfile() {
 // 這台裝置的狀態
 // 不存「幾點結束」，改存「還剩多久」＋伺服器時間（lastSeen），
 // 朋友那邊用伺服器時間換算，就不會受到各自電腦時鐘不準的影響
+// 記住這個分頁「最後一次操作」的時間（開始、暫停、切換專注／休息、重置）
+// 定時回報不算操作，所以這個時間只有在狀態真的改變時才會更新
+let lastStatusKey = "";
+let statusChangedAt = Date.now();
+
 function myDeviceEntry(statusOverride) {
     const timer = window.getTimerState ? window.getTimerState() : { status: "idle", todayFocusMs: 0 };
     const now = Date.now();
@@ -123,7 +128,14 @@ function myDeviceEntry(statusOverride) {
     let remainingMs = null;
     if ((status === "focusing" || status === "break") && timer.phaseEndsAt) remainingMs = Math.max(0, timer.phaseEndsAt - now);
     else if (status === "paused") remainingMs = timer.remainingMs || null;
+
+    const statusKey = `${status}|${timer.phaseEndsAt || ""}|${status === "paused" ? timer.remainingMs : ""}`;
+    if (statusKey !== lastStatusKey && status !== "offline") {
+        lastStatusKey = statusKey;
+        statusChangedAt = now;
+    }
     return {
+        changedAgoMs: now - statusChangedAt,
         status,
         remainingMs,
         taskName: isSharingTask() ? (timer.taskName || "") : "",
@@ -478,17 +490,23 @@ function getDeviceInfo(device, serverNow) {
     let today = device.todayKey === getLocalDateKey() ? (device.todayFocusMs || 0) : 0;
     if (status === "focusing" && endsAt) today += Math.max(0, Math.min(serverNow, endsAt) - writtenAt);
 
-    return { status, clock, today, taskName: device.taskName || "", writtenAt, endsAt: endsAt || 0, id: device.id || "" };
+    // 最後操作時間（換算成伺服器時間）；舊版資料沒有這個欄位，就用回報時間代替
+    const changedAt = writtenAt - (device.changedAgoMs || 0);
+    return { status, clock, today, taskName: device.taskName || "", changedAt, id: device.id || "" };
 }
 
 function getLiveInfo(member, serverNow) {
     const infos = getDevices(member).map((d) => getDeviceInfo(d, serverNow));
     if (infos.length === 0) return { status: "offline", clock: "", today: 0, taskName: "" };
-    // 先比狀態；同樣狀態時選「最晚結束」的那個（最新開始的番茄），再用分頁編號固定順序
-    // 不用「最近一次回報」來比，因為每個分頁輪流回報，會讓畫面跳來跳去
+    // 同一個帳號有好幾個分頁時：
+    // 1. 正在計時的（專注／休息／暫停）優先於閒置，閒置優先於離線
+    // 2. 同一級裡，選「最後操作」的那個分頁（最後按開始／暫停／重置的）
+    //    → 新瀏覽器按下開始，就會蓋過已經關掉、但來不及送出離線的舊瀏覽器
+    // 3. 再用分頁編號固定順序，避免畫面跳動
+    const level = (status) => (status === "offline" ? 2 : status === "idle" ? 1 : 0);
     infos.sort((a, b) =>
-        (STATUS_ORDER[a.status] - STATUS_ORDER[b.status])
-        || (b.endsAt - a.endsAt)
+        (level(a.status) - level(b.status))
+        || (b.changedAt - a.changedAt)
         || a.id.localeCompare(b.id));
     const best = infos[0];
     return { ...best, today: Math.max(...infos.map((i) => i.today)) };
