@@ -28,6 +28,16 @@ let isWorkMode = true;
 let remainingTomatoes = tomatoCountSetting; 
 let isSoundOn = true; 
 let isTimerPaused = false; // 多人連線顯示「暫停中」用
+// 同帳號多分頁／多裝置同步計時（timersync.js）：
+// 主控分頁（最後操作的那個）負責累計專注時間、發金幣、切換專注／休息；其他分頁只顯示同樣的倒數
+let isTimerOwner = true;
+let applyingRemoteTimer = false;
+const TAKEOVER_GRACE_MS = 8000; // 主控分頁不見時，倒數結束 8 秒後由其他分頁接手
+// 專注「段落」：每次開始、繼續、換任務都是新的一段。主控分頁會把「這一段記錄到哪裡」存起來，
+// 接手的分頁就從那裡繼續算，不會少算也不會重複算
+let focusSegmentId = null;
+let focusSegmentStartedAt = null;
+const FOCUS_SEGMENT_KEY = 'pomodoro_focus_segment';
 
 // 資料持久化 (localStorage) - [真實資料來源]
 let coins = parseInt(localStorage.getItem('pomodoro_coins')) || 120;
@@ -103,14 +113,53 @@ function getTimerState() {
         phaseEndsAt: isRunning ? targetTime : null,
         remainingMs: isRunning ? null : totalSeconds * 1000,
         taskName: currentTask ? currentTask.text : '',
-        todayFocusMs: dailyFocusMilliseconds[getLocalDateKey(new Date())] || 0
+        todayFocusMs: dailyFocusMilliseconds[getLocalDateKey(new Date())] || 0,
+        isWorkMode,
+        remainingTomatoes,
+        workTimeSetting,
+        breakTimeSetting,
+        tomatoCountSetting,
+        activeTaskId,
+        segmentId: focusSegmentId
     };
-};
+}
+
+// 接手時：從主控分頁最後記錄到的時間開始算
+function resumeFocusTracking() {
+    focusTrackingTaskId = activeTaskId;
+    let segment = null;
+    try { segment = JSON.parse(localStorage.getItem(FOCUS_SEGMENT_KEY)); } catch (error) { segment = null; }
+    if (segment && segment.id === focusSegmentId && segment.until) {
+        focusTrackingStartedAt = segment.until;
+    } else {
+        focusTrackingStartedAt = focusSegmentStartedAt || Date.now();
+    }
+}
 
 window.getTimerState = getTimerState;
 
-function notifyTimerState() {
-    window.dispatchEvent(new CustomEvent('tomodoro:timer', { detail: getTimerState() }));
+// isLocal = true：這個分頁自己做的操作，要同步給同帳號的其他分頁／裝置
+function notifyTimerState(isLocal = true) {
+    if (isLocal && !applyingRemoteTimer && isRunning && isWorkMode) {
+        focusSegmentId = Math.random().toString(36).slice(2, 10);
+        focusSegmentStartedAt = Date.now();
+    }
+    const detail = getTimerState();
+    window.dispatchEvent(new CustomEvent('tomodoro:timer', { detail }));
+    if (isLocal && !applyingRemoteTimer) {
+        window.dispatchEvent(new CustomEvent('tomodoro:timer-local', { detail }));
+    }
+}
+
+function playAlarm() {
+    if (!isSoundOn) return;
+    const alarmSound = document.getElementById('alarm-audio');
+    if (alarmSound) {
+        alarmSound.currentTime = 0;
+        alarmSound.play().catch(error => {
+            console.log("播放失敗原因：", error);
+        });
+    }
 }
 if (startBtn) {
     startBtn.addEventListener('click', () => {
@@ -121,6 +170,7 @@ if (startBtn) {
             }
             clearInterval(timerId); // 清除計時器
             isRunning = false;
+            isTimerOwner = true;
             startBtn.innerText = isWorkMode ? "繼續專注" : "繼續休息";
             isTimerPaused = true;
             notifyTimerState();
@@ -136,22 +186,44 @@ if (startBtn) {
 
         isRunning = true;
         isTimerPaused = false;
+        isTimerOwner = true;
         startBtn.innerText = "暫停"; // 計時中顯示「暫停」
 
         const now = Date.now();
         targetTime = now + totalSeconds * 1000;
         focusTrackingStartedAt = isWorkMode ? now : null;
         focusTrackingTaskId = isWorkMode ? activeTaskId : null;
+        clearInterval(timerId);
         runLoopTimer();
         notifyTimerState();
     });
 }
 
 function runLoopTimer() {
+    let followerRang = false;
     timerId = setInterval(() => {
         const now = Date.now();
         const remainingMs = targetTime - now;
         totalSeconds = Math.ceil(remainingMs / 1000);
+
+        // 跟隨中的分頁：只顯示倒數，時間到了響鈴，等主控分頁切換下一段
+        if (!isTimerOwner) {
+            if (totalSeconds > 0) {
+                updateTimerDisplay();
+                return;
+            }
+            totalSeconds = 0;
+            updateTimerDisplay();
+            if (!followerRang) {
+                followerRang = true;
+                playAlarm();
+            }
+            if (now - targetTime < TAKEOVER_GRACE_MS) return;
+            // 主控分頁一直沒有回應（可能被關掉了）→ 由這個分頁接手，並補上沒記到的專注時間
+            isTimerOwner = true;
+            if (isWorkMode) resumeFocusTracking();
+            else focusTrackingStartedAt = null;
+        }
 
         if (isWorkMode) {
             recordFocusUntil(Math.min(now, targetTime));
@@ -161,16 +233,7 @@ function runLoopTimer() {
             updateTimerDisplay();
         } else {
             clearInterval(timerId);
-            
-            if (isSoundOn) {
-                const alarmSound = document.getElementById('alarm-audio');
-                if (alarmSound) {
-                    alarmSound.currentTime = 0;
-                    alarmSound.play().catch(error => {
-                        console.log("播放失敗原因：", error);
-                    });
-                }
-            }
+            if (!followerRang) playAlarm();
 
             if (isWorkMode) {
                 focusTrackingStartedAt = null;
@@ -238,6 +301,7 @@ if (resetBtn) {
         clearInterval(timerId);
         isRunning = false;
         isTimerPaused = false;
+        isTimerOwner = true;
         focusTrackingStartedAt = null;
         focusTrackingTaskId = null;
         isWorkMode = true;
@@ -249,6 +313,98 @@ if (resetBtn) {
         notifyTimerState();
     });
 }
+
+// ---------- 套用其他分頁／裝置的計時（timersync.js 呼叫） ----------
+function setSettingInput(element, value) {
+    if (!element) return;
+    element.value = value;
+    element.readOnly = true;
+    element.removeAttribute('aria-invalid');
+}
+
+window.applyRemoteTimerState = function(state, options = {}) {
+    applyingRemoteTimer = true;
+    try {
+        // 如果我原本是主控而且正在專注，先把到現在為止的時間記好
+        if (isTimerOwner && isRunning && isWorkMode && focusTrackingStartedAt !== null) {
+            recordFocusUntil(Math.min(Date.now(), targetTime));
+        }
+        clearInterval(timerId);
+        isTimerOwner = false;
+        focusTrackingStartedAt = null;
+        focusTrackingTaskId = null;
+
+        if (state.workTimeSetting) { workTimeSetting = state.workTimeSetting; setSettingInput(workValueEl, workTimeSetting); }
+        if (state.breakTimeSetting) { breakTimeSetting = state.breakTimeSetting; setSettingInput(breakValueEl, breakTimeSetting); }
+        if (state.tomatoCountSetting) { tomatoCountSetting = state.tomatoCountSetting; setSettingInput(tomatoValueEl, tomatoCountSetting); }
+        if (typeof state.remainingTomatoes === 'number') remainingTomatoes = state.remainingTomatoes;
+        isWorkMode = state.isWorkMode !== false;
+
+        if ('activeTaskId' in state) {
+            const exists = tasks.some(task => task.id == state.activeTaskId);
+            activeTaskId = exists ? state.activeTaskId : null;
+            if (activeTaskId) localStorage.setItem('pomodoro_active_task', activeTaskId);
+            else localStorage.removeItem('pomodoro_active_task');
+            renderTasks();
+        }
+
+        focusSegmentId = state.segmentId || null;
+        focusSegmentStartedAt = state.segmentStartedAt || Date.now();
+
+        if (state.status === 'focusing' || state.status === 'break') {
+            isRunning = true;
+            isTimerPaused = false;
+            targetTime = state.phaseEndsAt;
+            totalSeconds = Math.max(0, Math.ceil((targetTime - Date.now()) / 1000));
+            if (startBtn) startBtn.innerText = isWorkMode ? "暫停" : "休息中...";
+            runLoopTimer();
+        } else if (state.status === 'paused') {
+            isRunning = false;
+            isTimerPaused = true;
+            totalSeconds = Math.max(0, Math.round((state.remainingMs || 0) / 1000));
+            if (startBtn) startBtn.innerText = isWorkMode ? "繼續專注" : "繼續休息";
+        } else {
+            isRunning = false;
+            isTimerPaused = false;
+            isWorkMode = true;
+            totalSeconds = workTimeSetting * 60;
+            if (startBtn) startBtn.innerText = "開始";
+        }
+        // 重新整理後接回自己原本的計時：這個分頁直接當主控，繼續記錄專注時間
+        if (options.becomeOwner) {
+            isTimerOwner = true;
+            if (isRunning && isWorkMode) resumeFocusTracking();
+        }
+        updateTimerDisplay();
+        updateTomatoDisplayUI();
+        updateActiveTaskUI();
+        notifyTimerState(false);
+    } finally {
+        applyingRemoteTimer = false;
+    }
+};
+
+// ---------- 重新讀取進度（同瀏覽器其他分頁或雲端更新時） ----------
+window.reloadProgressFromStorage = function() {
+    coins = parseInt(localStorage.getItem('pomodoro_coins')) || coins;
+    tasks = JSON.parse(localStorage.getItem('pomodoro_tasks')) || [];
+    dailyFocusMilliseconds = JSON.parse(localStorage.getItem('pomodoro_daily_focus_ms')) || {};
+    dailyTaskFocusMilliseconds = JSON.parse(localStorage.getItem('pomodoro_daily_task_focus_ms')) || {};
+    const storedActiveTask = localStorage.getItem('pomodoro_active_task');
+    if (storedActiveTask !== null) activeTaskId = storedActiveTask;
+    updateCoinDisplay();
+    renderTasks();
+    updateActiveTaskUI();
+    updateSketchAchievementsUI();
+};
+
+// 同一個瀏覽器的其他分頁改了進度（金幣、任務、專注時間）→ 這個分頁也跟著更新
+let storageReloadTimer = null;
+window.addEventListener('storage', (event) => {
+    if (!event.key || !event.key.startsWith('pomodoro_')) return;
+    clearTimeout(storageReloadTimer);
+    storageReloadTimer = setTimeout(window.reloadProgressFromStorage, 300);
+});
 
 function getLocalDateKey(date) {
     const year = date.getFullYear();
@@ -294,6 +450,7 @@ function recordFocusUntil(endTimestamp) {
     }
 
     focusTrackingStartedAt = endTimestamp;
+    if (focusSegmentId) localStorage.setItem(FOCUS_SEGMENT_KEY, JSON.stringify({ id: focusSegmentId, until: endTimestamp }));
     localStorage.setItem('pomodoro_daily_focus_ms', JSON.stringify(dailyFocusMilliseconds));
     localStorage.setItem('pomodoro_daily_task_focus_ms', JSON.stringify(dailyTaskFocusMilliseconds));
     updateHeatmapUI();
@@ -400,12 +557,18 @@ window.deleteTask = function(id) {
 window.selectActiveTask = function(id) {
     activeTaskId = id;
     localStorage.setItem('pomodoro_active_task', activeTaskId);
+    if (isRunning && isWorkMode && isTimerOwner) {
+        // 專注中換任務：先把前一個任務的時間記好，之後的時間算新任務
+        recordFocusUntil(Math.min(Date.now(), targetTime));
+        focusTrackingTaskId = activeTaskId;
+    }
     updateActiveTaskUI();
     renderTasks();
+    notifyTimerState();
 };
 
 function updateActiveTaskUI() {
-    notifyTimerState();
+    notifyTimerState(false);
     if (!activeTaskNameEl) return;
     if (!activeTaskId) {
         activeTaskNameEl.innerText = "尚未選擇任務 (點擊待辦清單設定)";
@@ -587,8 +750,12 @@ if (applyBtn) {
         totalSeconds = workTimeSetting * 60;
         remainingTomatoes = tomatoCountSetting;
         isWorkMode = true;
+        isTimerPaused = false;
+        isTimerOwner = true;
+        if (startBtn) startBtn.innerText = "開始";
         updateTimerDisplay();
         updateTomatoDisplayUI();
+        notifyTimerState();
     });
 }
 

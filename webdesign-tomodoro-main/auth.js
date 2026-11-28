@@ -6,7 +6,7 @@ import {
     getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-auth.js";
 import {
-    getFirestore, doc, getDoc, setDoc, serverTimestamp
+    getFirestore, doc, getDoc, setDoc, onSnapshot, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -111,6 +111,8 @@ onAuthStateChanged(auth, async (user) => {
     currentUser = user;
     loggedOutBox.hidden = !!user;
     loggedInBox.hidden = !user;
+    if (unsubscribeUserDoc) unsubscribeUserDoc();
+    unsubscribeUserDoc = null;
     if (!user) {
         syncReady = false;
         clearTimeout(saveTimer);
@@ -140,6 +142,7 @@ onAuthStateChanged(auth, async (user) => {
             });
             $("profile-joined").textContent = formatDate(new Date());
             await syncOnLogin({});
+            startLiveSync();
         } else {
             const data = snap.data();
             profileData = data;
@@ -147,6 +150,7 @@ onAuthStateChanged(auth, async (user) => {
             await setDoc(ref, { lastLoginAt: serverTimestamp() }, { merge: true });
             $("profile-joined").textContent = formatDate(data.createdAt);
             await syncOnLogin(data);
+            startLiveSync();
         }
     } catch (error) {
         showSyncError(error);
@@ -163,7 +167,20 @@ document.querySelectorAll(".nav-item").forEach((item) => {
 //      登入時比較「本機」和「雲端」哪邊比較新，用新的那份。
 const LOCAL_TIME_KEY = "tomodoro_local_updated";  // 本機進度最後變動時間
 const LOCAL_OWNER_KEY = "tomodoro_local_owner";   // 本機進度屬於哪個帳號
-const SAVE_DELAY = 2000;
+const SAVE_DELAY = 3000;            // 進度變動後 3 秒上傳
+const MIN_UPLOAD_GAP = 60 * 1000;   // 但最多 1 分鐘上傳一次（專注時每秒都在變，避免用光免費額度）
+let lastUploadAt = 0;
+let unsubscribeUserDoc = null;
+
+// 分頁編號（和 rooms.js、timersync.js 共用）
+const TAB_ID = (() => {
+    let id = sessionStorage.getItem("tomodoro_tab_id");
+    if (!id) {
+        id = "t" + Array.from(crypto.getRandomValues(new Uint8Array(8)), (n) => n.toString(36)).join("").slice(0, 12);
+        sessionStorage.setItem("tomodoro_tab_id", id);
+    }
+    return id;
+})();
 
 const originalSetItem = Storage.prototype.setItem;
 const originalRemoveItem = Storage.prototype.removeItem;
@@ -191,21 +208,23 @@ Storage.prototype.removeItem = function (key) {
 };
 
 function scheduleSave() {
-    if (!currentUser || !syncReady) return;
-    clearTimeout(saveTimer);
-    syncStatus.textContent = "有新進度，準備儲存…";
-    saveTimer = setTimeout(uploadProgress, SAVE_DELAY);
+    if (!currentUser || !syncReady || saveTimer) return;   // 已經排好上傳了，等它就好
+    const delay = Math.max(SAVE_DELAY, lastUploadAt + MIN_UPLOAD_GAP - Date.now());
+    if (delay > SAVE_DELAY) syncStatus.textContent = "進度已存在這台裝置，稍後自動同步到雲端";
+    saveTimer = setTimeout(uploadProgress, delay);
 }
 
 async function uploadProgress() {
     clearTimeout(saveTimer);
     saveTimer = null;
     if (!currentUser) return;
+    lastUploadAt = Date.now();
     const localTime = Number(localStorage.getItem(LOCAL_TIME_KEY)) || Date.now();
     try {
         await setDoc(doc(db, "users", currentUser.uid), {
             progress: readLocalProgress(),
             progressClientTime: localTime,
+            progressTab: TAB_ID,
             progressUpdatedAt: serverTimestamp()
         }, { merge: true });
         originalSetItem.call(localStorage, LOCAL_OWNER_KEY, currentUser.uid);
@@ -270,6 +289,35 @@ async function syncOnLogin(data) {
         originalSetItem.call(localStorage, LOCAL_OWNER_KEY, currentUser.uid);
         syncStatus.textContent = `已同步：${formatTime(new Date(cloudTime))}`;
     }
+}
+
+// 其他裝置上傳了比較新的進度 → 直接套用到這個分頁（不用重新整理）
+function startLiveSync() {
+    if (unsubscribeUserDoc || !currentUser) return;
+    unsubscribeUserDoc = onSnapshot(doc(db, "users", currentUser.uid), (snap) => {
+        if (snap.metadata.hasPendingWrites || !snap.exists()) return;
+        const data = snap.data();
+
+        // 暱稱或大頭貼在別的裝置改了
+        if (data.nickname !== profileData.nickname || data.avatarData !== profileData.avatarData) {
+            profileData = { ...profileData, nickname: data.nickname, avatarData: data.avatarData };
+            showProfile();
+        }
+
+        if (!data.progress || data.progressTab === TAB_ID || !syncReady) return;
+        const cloudTime = cloudTimeOf(data);
+        const localTime = Number(localStorage.getItem(LOCAL_TIME_KEY)) || 0;
+        if (cloudTime <= localTime) return;   // 這台的比較新（或一樣），不用套用
+
+        Object.keys(readLocalProgress()).forEach((key) => originalRemoveItem.call(localStorage, key));
+        Object.entries(data.progress).forEach(([key, value]) => {
+            if (key.startsWith(STORAGE_PREFIX)) originalSetItem.call(localStorage, key, value);
+        });
+        originalSetItem.call(localStorage, LOCAL_TIME_KEY, String(cloudTime));
+        if (window.reloadProgressFromStorage) window.reloadProgressFromStorage();
+        refreshCoins();
+        syncStatus.textContent = `已同步其他裝置的進度：${formatTime(new Date())}`;
+    }, (error) => console.warn("無法即時同步進度", error));
 }
 
 // 切換分頁、縮小視窗或關閉網頁時，馬上把還沒存的進度送出
