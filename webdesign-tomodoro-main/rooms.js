@@ -455,7 +455,7 @@ const STATUS_TEXT = {
 const STATUS_ORDER = { focusing: 0, break: 1, paused: 2, idle: 3, offline: 4 };
 
 function getDevices(member) {
-    if (member.devices) return Object.values(member.devices);
+    if (member.devices) return Object.entries(member.devices).map(([id, d]) => ({ ...d, id }));
     // 舊版資料（還沒有分裝置）
     const remainingMs = member.phaseEndsAt ? member.phaseEndsAt - (member.statusUpdatedAt || 0) : member.remainingMs;
     return [{ ...member, remainingMs }];
@@ -478,13 +478,18 @@ function getDeviceInfo(device, serverNow) {
     let today = device.todayKey === getLocalDateKey() ? (device.todayFocusMs || 0) : 0;
     if (status === "focusing" && endsAt) today += Math.max(0, Math.min(serverNow, endsAt) - writtenAt);
 
-    return { status, clock, today, taskName: device.taskName || "", writtenAt };
+    return { status, clock, today, taskName: device.taskName || "", writtenAt, endsAt: endsAt || 0, id: device.id || "" };
 }
 
 function getLiveInfo(member, serverNow) {
     const infos = getDevices(member).map((d) => getDeviceInfo(d, serverNow));
     if (infos.length === 0) return { status: "offline", clock: "", today: 0, taskName: "" };
-    infos.sort((a, b) => (STATUS_ORDER[a.status] - STATUS_ORDER[b.status]) || (b.writtenAt - a.writtenAt));
+    // 先比狀態；同樣狀態時選「最晚結束」的那個（最新開始的番茄），再用分頁編號固定順序
+    // 不用「最近一次回報」來比，因為每個分頁輪流回報，會讓畫面跳來跳去
+    infos.sort((a, b) =>
+        (STATUS_ORDER[a.status] - STATUS_ORDER[b.status])
+        || (b.endsAt - a.endsAt)
+        || a.id.localeCompare(b.id));
     const best = infos[0];
     return { ...best, today: Math.max(...infos.map((i) => i.today)) };
 }
