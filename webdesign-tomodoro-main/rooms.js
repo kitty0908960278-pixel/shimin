@@ -32,13 +32,14 @@ let pendingInviteCode = new URLSearchParams(location.search).get("room");
 let serverOffset = 0;        // 伺服器時間 - 這台裝置的時間（用來校正每台裝置時鐘不一樣的問題）
 let cleanedRooms = new Set();
 
-// 每台裝置（每個瀏覽器）有自己的編號，同一個帳號開兩台裝置時才不會互相覆蓋狀態
-const DEVICE_KEY = "tomodoro_device_id";
+// 每個分頁有自己的編號（存在 sessionStorage，每個分頁各自一份）
+// 同一個帳號開好幾個分頁或好幾台裝置時，各自寫自己的那一格，不會互相覆蓋
+const DEVICE_KEY = "tomodoro_tab_id";
 const DEVICE_ID = (() => {
-    let id = localStorage.getItem(DEVICE_KEY);
+    let id = sessionStorage.getItem(DEVICE_KEY);
     if (!id) {
-        id = "d" + Array.from(crypto.getRandomValues(new Uint8Array(8)), (n) => n.toString(36)).join("").slice(0, 12);
-        localStorage.setItem(DEVICE_KEY, id);
+        id = "t" + Array.from(crypto.getRandomValues(new Uint8Array(8)), (n) => n.toString(36)).join("").slice(0, 12);
+        sessionStorage.setItem(DEVICE_KEY, id);
     }
     return id;
 })();
@@ -164,7 +165,9 @@ window.addEventListener("pagehide", () => {
     if (currentUser && Object.keys(myRooms).length) pushMyStatus("offline");
 });
 document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && currentUser) pushMyStatus();
+    if (document.visibilityState !== "visible") return;
+    renderMembers();   // 切回來時馬上重畫，不要讓畫面停在背景時最後一次的數字
+    if (currentUser) pushMyStatus();
     // 註：切到背景時不送「離線」，手機關螢幕讀書時才不會被誤判
 });
 
@@ -416,14 +419,18 @@ function updateServerOffset() {
     if (server && entry.statusUpdatedAt) serverOffset = server - entry.statusUpdatedAt;
 }
 
-// 刪掉自己超過 2 天沒用的舊裝置紀錄（例如換過瀏覽器）
+// 刪掉自己已經關掉的分頁紀錄（離線超過 10 分鐘，或超過 2 天沒消息）
 function cleanOldDevices(roomId) {
     if (cleanedRooms.has(roomId) || !currentUser) return;
     const me = members.find((m) => m.uid === currentUser.uid);
     if (!me || !me.devices) return;
     cleanedRooms.add(roomId);
     const old = Object.entries(me.devices)
-        .filter(([id, d]) => id !== DEVICE_ID && Date.now() + serverOffset - (toMillis(d.lastSeen) || 0) > 2 * 24 * 60 * 60 * 1000)
+        .filter(([id, d]) => {
+            if (id === DEVICE_ID) return false;
+            const age = Date.now() + serverOffset - (toMillis(d.lastSeen) || 0);
+            return (d.status === "offline" && age > 10 * 60 * 1000) || age > 2 * 24 * 60 * 60 * 1000;
+        })
         .map(([id]) => id);
     if (old.length === 0) return;
     const updates = {};
